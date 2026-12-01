@@ -6,7 +6,7 @@ import os
 import shutil
 from datetime import datetime
 
-from .base import BaseManager, Package
+from .base import OUTDATED_TIMEOUT, BaseManager, OutdatedPackage, Package
 from ._subprocess import run_command
 
 _CELLAR_PATHS = (
@@ -67,6 +67,27 @@ class BrewManager(BaseManager):
                     break
             packages.append(Package(name=name, version=version, manager=self.name, size=None, install_date=install_date, source=source))
         return packages
+
+    async def outdated(self) -> builtins.list[OutdatedPackage]:
+        # Read-only check: never let it trigger a Homebrew auto-update.
+        out, err, rc = await run_command(
+            ["brew", "outdated", "--formula", "--json=v2"],
+            timeout_secs=OUTDATED_TIMEOUT,
+            env={"HOMEBREW_NO_AUTO_UPDATE": "1"},
+        )
+        if rc != 0:
+            raise RuntimeError(err.strip().splitlines()[-1] if err.strip() else f"brew exited {rc}")
+        data = json.loads(out)
+        result: builtins.list[OutdatedPackage] = []
+        for f in data.get("formulae", []):
+            if not isinstance(f, dict) or f.get("pinned") or not f.get("name"):
+                continue
+            installed = f.get("installed_versions") or [""]
+            result.append(
+                OutdatedPackage(str(f["name"]), str(installed[-1]),
+                                str(f.get("current_version", "")), self.name)
+            )
+        return result
 
     async def update(self, name: str, dry_run: bool = False) -> tuple[bool, str]:
         cmd = ["brew", "upgrade", name]

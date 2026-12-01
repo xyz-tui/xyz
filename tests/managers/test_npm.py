@@ -130,3 +130,25 @@ async def test_check_orphans_stub_returns_empty(manager, fake_subprocess) -> Non
 
 def test_manager_name_is_npm(manager) -> None:
     assert manager.name == "npm"
+
+
+async def test_outdated_accepts_exit_1_and_uses_wanted(manager, fake_subprocess) -> None:
+    payload = json.dumps({
+        "typescript": {"current": "5.4.5", "wanted": "5.5.0", "latest": "6.0.0"},
+        "same": {"current": "1.0.0", "wanted": "1.0.0", "latest": "2.0.0"},
+    })
+    with fake_subprocess("xyz.managers.npm", stdout=payload, returncode=1):
+        result = await manager.outdated()
+
+    assert [(p.name, p.current, p.latest) for p in result] == [("typescript", "5.4.5", "5.5.0")]
+
+
+async def test_outdated_empty_output_is_empty(manager, fake_subprocess) -> None:
+    with fake_subprocess("xyz.managers.npm", stdout="", returncode=0):
+        assert await manager.outdated() == []
+
+
+async def test_outdated_raises_on_real_failure(manager, fake_subprocess) -> None:
+    with fake_subprocess("xyz.managers.npm", stderr="npm ERR! network", returncode=2):
+        with pytest.raises(RuntimeError, match="network"):
+            await manager.outdated()

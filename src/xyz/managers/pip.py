@@ -7,7 +7,7 @@ import json
 import os
 from datetime import datetime
 
-from .base import BaseManager, Package
+from .base import OUTDATED_TIMEOUT, BaseManager, OutdatedPackage, Package
 from ._subprocess import run_command
 
 
@@ -61,6 +61,20 @@ class PipManager(BaseManager):
                     break
             packages.append(Package(name=name, version=version, manager=self.name, install_date=install_date, source=source))
         return packages
+
+    async def outdated(self) -> builtins.list[OutdatedPackage]:
+        out, err, rc = await run_command(
+            [*self._cmd, "list", "--outdated", "--format=json"], timeout_secs=OUTDATED_TIMEOUT
+        )
+        if rc != 0:
+            raise RuntimeError(err.strip().splitlines()[-1] if err.strip() else f"pip exited {rc}")
+        data = json.loads(out)
+        return [
+            OutdatedPackage(str(p["name"]), str(p.get("version", "")),
+                            str(p["latest_version"]), self.name)
+            for p in data
+            if isinstance(p, dict) and p.get("name") and p.get("latest_version")
+        ]
 
     async def update(self, name: str, dry_run: bool = False) -> tuple[bool, str]:
         import sys

@@ -4,17 +4,20 @@ import asyncio
 import re
 import subprocess
 from collections import Counter
+from collections.abc import Mapping
 from typing import Optional, Sequence, Any, AsyncGenerator
 
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from rich.markup import escape
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widget import Widget
 from textual.widgets import Button, DataTable, Input, Label, Static
 
-from xyz.managers import Package, ManagerRegistry
+from xyz.managers import ManagerRegistry, OutdatedPackage, Package, UpgradeResult
 
 try:
     from mermaid_ascii import _resolve_binary as _mermaid_binary
@@ -320,6 +323,145 @@ class ConfirmUpdateModal(ModalScreen[bool]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         self.dismiss(event.button.id == "btn-confirm")
+
+
+# ---------------------------------------------------------------------------
+# Upgrade-all modals and formatting
+# ---------------------------------------------------------------------------
+
+def _format_upgrade_preview(
+    outdated: Mapping[str, Sequence[OutdatedPackage]], failed: Sequence[str]
+) -> str:
+    lines: list[str] = []
+    for manager, pkgs in outdated.items():
+        note = " (based on the last brew update)" if manager == "brew" else ""
+        lines.append(f"[bold]{escape(manager)}[/bold] — {len(pkgs)} outdated{note}")
+        lines.extend(
+            f"  {escape(p.name)}  {escape(p.current)} → {escape(p.latest)}" for p in pkgs
+        )
+        lines.append("")
+    if failed:
+        lines.append(f"[yellow]Could not check: {escape(', '.join(failed))}[/yellow]")
+    return "\n".join(lines).rstrip()
+
+
+def _first_error_line(output: str) -> str:
+    lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    return next((ln for ln in lines if "error" in ln.lower()), lines[0] if lines else "no output")
+
+
+def _format_upgrade_summary(results: Sequence[UpgradeResult]) -> str:
+    failed = [r for r in results if not r.ok]
+    head = f"Upgraded {len(results) - len(failed)} of {len(results)} packages."
+    if not failed:
+        return head
+    details = "\n".join(
+        f"  {escape(r.pkg.manager)}: {escape(r.pkg.name)} — {escape(_first_error_line(r.output))}"
+        for r in failed
+    )
+    return f"{head}\n\n[red]Failed:[/red]\n{details}"
+
+
+class ConfirmUpgradeAllModal(ModalScreen[bool]):
+    DEFAULT_CSS = """
+    ConfirmUpgradeAllModal { align: center middle; }
+    #modal-box {
+        width: 70; height: auto; max-height: 85%;
+        border: thick $primary; background: $surface; padding: 1 2;
+    }
+    #modal-title { text-align: center; color: $primary; text-style: bold; margin-bottom: 1; }
+    #modal-output {
+        background: $panel; padding: 1; margin-bottom: 1; height: auto; max-height: 24;
+    }
+    #modal-buttons { layout: horizontal; align: center middle; height: 3; }
+    #modal-buttons Button { margin: 0 2; }
+    """
+
+    def __init__(
+        self, outdated: Mapping[str, Sequence[OutdatedPackage]], failed: Sequence[str]
+    ) -> None:
+        super().__init__()
+        self.outdated = outdated
+        self.failed = failed
+
+    def compose(self) -> ComposeResult:
+        total = sum(len(v) for v in self.outdated.values())
+        with Vertical(id="modal-box"):
+            yield Label(f"Upgrade All (Preview) — {total} packages", id="modal-title")
+            with VerticalScroll(id="modal-output"):
+                yield Static(_format_upgrade_preview(self.outdated, self.failed))
+            with Horizontal(id="modal-buttons"):
+                yield Button("Cancel", variant="default", id="btn-cancel")
+                yield Button("Upgrade all", variant="primary", id="btn-confirm")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id == "btn-confirm")
+
+
+class UpgradeProgressModal(ModalScreen[None]):
+    DEFAULT_CSS = """
+    UpgradeProgressModal { align: center middle; }
+    #modal-box {
+        width: 58; height: auto;
+        border: thick $primary; background: $surface; padding: 1 2;
+    }
+    #modal-title { text-align: center; color: $primary; text-style: bold; margin-bottom: 1; }
+    """
+
+    def __init__(self, total: int) -> None:
+        super().__init__()
+        self.total = total
+        self.done = 0
+        self.last = ""
+
+    def _status(self) -> str:
+        last = f"\nlast: {escape(self.last)}" if self.last else ""
+        return f"{self.done}/{self.total} done{last}"
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="modal-box"):
+            yield Label("Upgrading packages…", id="modal-title")
+            yield Label(self._status(), id="progress-status")
+            yield Label("[dim]Quit is disabled until this finishes.[/dim]")
+
+    def advance(self, result: UpgradeResult) -> None:
+        self.done += 1
+        mark = "ok" if result.ok else "FAILED"
+        self.last = f"{result.pkg.manager} {result.pkg.name} ({mark})"
+        try:
+            self.query_one("#progress-status", Label).update(self._status())
+        except NoMatches:
+            pass  # not mounted yet; compose() renders the current state
+
+
+class UpgradeSummaryModal(ModalScreen[None]):
+    DEFAULT_CSS = """
+    UpgradeSummaryModal { align: center middle; }
+    #modal-box {
+        width: 70; height: auto; max-height: 85%;
+        border: thick $primary; background: $surface; padding: 1 2;
+    }
+    #modal-title { text-align: center; color: $primary; text-style: bold; margin-bottom: 1; }
+    #modal-output {
+        background: $panel; padding: 1; margin-bottom: 1; height: auto; max-height: 24;
+    }
+    #modal-buttons { layout: horizontal; align: center middle; height: 3; }
+    """
+
+    def __init__(self, results: Sequence[UpgradeResult]) -> None:
+        super().__init__()
+        self.results = results
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="modal-box"):
+            yield Label("Upgrade All — Done", id="modal-title")
+            with VerticalScroll(id="modal-output"):
+                yield Static(_format_upgrade_summary(self.results))
+            with Horizontal(id="modal-buttons"):
+                yield Button("OK", variant="primary", id="btn-ok")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(None)
 
 
 # ---------------------------------------------------------------------------
@@ -669,6 +811,8 @@ class XYZApp(App[None]):
     def __init__(self) -> None:
         super().__init__()
         self._managers_registry = ManagerRegistry()
+        self._upgrading = False  # an upgrade-all flow is active (any stage)
+        self._upgrade_running = False  # package subprocesses are actually running
         self._all_packages: list[Package] = []
         self._display_rows: Sequence[Package | None] = []
         self._dupe_names: set[str] = set()
@@ -1178,12 +1322,58 @@ class XYZApp(App[None]):
             else:
                 self.notify(f"Failed to delete {pkg.name}\n{output}", title="Delete Error", severity="error")
 
+    async def action_quit(self) -> None:
+        # Quitting cancels workers but leaves pip/brew/npm children running half-finished.
+        if self._upgrade_running:
+            self.notify(
+                "An upgrade is running. Wait for it to finish before quitting.",
+                title="Quit blocked",
+                severity="warning",
+            )
+            return
+        self.exit()
+
     def action_upgrade_all(self) -> None:
-        self.notify(
-            f"Upgrading {len(self._all_packages)} packages across all managers…",
-            title="Upgrade All",
-        )
-        # TODO: await self._managers_registry.upgrade_all()
+        # Guard here, not via exclusive=True alone: exclusive would cancel the run in flight.
+        if self._upgrading:
+            self.notify("An upgrade is already running.", severity="warning")
+            return
+        self._upgrading = True
+        self._run_upgrade_all()
+
+    @work(exclusive=True, group="upgrade_all")
+    async def _run_upgrade_all(self) -> None:
+        try:
+            self.notify("Checking for outdated packages…", title="Upgrade All")
+            outdated, failed = await self._managers_registry.scan_outdated()
+            if not outdated:
+                note = f" Could not check: {', '.join(failed)}." if failed else ""
+                self.notify(f"Nothing to upgrade.{note}", title="Upgrade All")
+                return
+
+            confirmed: bool = await self.push_screen_wait(ConfirmUpgradeAllModal(outdated, failed))
+            if not confirmed:
+                return
+
+            progress = UpgradeProgressModal(sum(len(v) for v in outdated.values()))
+            self.push_screen(progress)
+            self._upgrade_running = True
+            try:
+                results = await self._managers_registry.upgrade_all(
+                    outdated, on_progress=progress.advance
+                )
+            finally:
+                self._upgrade_running = False
+                try:
+                    progress.dismiss()
+                # Best effort: the modal may already be gone; never mask the upgrade results.
+                except Exception:  # noqa: BLE001, S110
+                    pass
+
+            await self.push_screen_wait(UpgradeSummaryModal(results))
+            self.run_worker(self._reload_packages())
+        finally:
+            self._upgrading = False
 
 
 def main() -> None:

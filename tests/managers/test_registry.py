@@ -4,7 +4,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 
-from xyz.managers.base import BaseManager, Package
+from xyz.managers.base import BaseManager, OutdatedPackage, Package
 from xyz.managers.registry import ManagerRegistry
 
 
@@ -123,3 +123,109 @@ async def test_registry_keeps_list_when_orphan_check_times_out() -> None:
     packages = await registry.scan_all()
 
     assert packages == [pkg]
+
+
+# -- outdated scan / upgrade_all --
+
+
+def _op(name: str, manager: str) -> OutdatedPackage:
+    return OutdatedPackage(name=name, current="1", latest="2", manager=manager)
+
+
+def _named(name: str, update: AsyncMock | None = None) -> MagicMock:
+    m = MagicMock(spec=BaseManager)
+    m.name = name
+    m.update = update or AsyncMock(return_value=(True, "ok"))
+    return m
+
+
+async def test_scan_outdated_reports_failed_manager_and_keeps_others() -> None:
+    good, bad = _named("npm"), _named("pip")
+    good.outdated = AsyncMock(return_value=[_op("ts", "npm")])
+    bad.outdated = AsyncMock(side_effect=RuntimeError("no network"))
+    found, failed = await ManagerRegistry(managers=[bad, good]).scan_outdated()
+    assert found == {"npm": [_op("ts", "npm")]}
+    assert failed == ["pip"]
+
+
+async def test_upgrade_all_runs_managers_concurrently_but_serial_within_one() -> None:
+    log: list[str] = []
+    active = {"pip": 0, "npm": 0}
+    peak = {"pip": 0, "npm": 0}
+    both_started = asyncio.Event()
+
+    def make(name: str) -> MagicMock:
+        async def update(pkg: str, dry_run: bool = False) -> tuple[bool, str]:
+            active[name] += 1
+            peak[name] = max(peak[name], active[name])
+            log.append(f"start {name}")
+            if {"start pip", "start npm"} <= set(log):
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=1)  # needs the other manager
+            await asyncio.sleep(0)
+            active[name] -= 1
+            return True, ""
+
+        return _named(name, AsyncMock(side_effect=update))
+
+    registry = ManagerRegistry(managers=[make("pip"), make("npm")])
+    results = await registry.upgrade_all({
+        "pip": [_op("a", "pip"), _op("b", "pip")],
+        "npm": [_op("c", "npm"), _op("d", "npm")],
+    })
+    assert len(results) == 4 and all(r.ok for r in results)
+    assert peak == {"pip": 1, "npm": 1}  # serial inside a manager
+    assert log[:2] in (["start pip", "start npm"], ["start npm", "start pip"])  # concurrent
+
+
+async def test_upgrade_all_partial_failures_do_not_stop_the_run() -> None:
+    calls: list[str] = []
+
+    async def update(name: str, dry_run: bool = False) -> tuple[bool, str]:
+        calls.append(name)
+        if name == "bad":
+            return False, "ERROR: nope\nmore"
+        if name == "boom":
+            raise RuntimeError("kaboom")
+        return True, "done"
+
+    seen: list[str] = []
+    registry = ManagerRegistry(managers=[_named("npm", AsyncMock(side_effect=update))])
+    results = await registry.upgrade_all(
+        {"npm": [_op("bad", "npm"), _op("boom", "npm"), _op("good", "npm")]},
+        on_progress=lambda r: seen.append(r.pkg.name),
+    )
+    assert calls == ["bad", "boom", "good"]
+    assert [(r.pkg.name, r.ok) for r in results] == [
+        ("bad", False), ("boom", False), ("good", True)
+    ]
+    assert results[1].output == "kaboom"
+    assert seen == ["bad", "boom", "good"]
+
+
+async def test_upgrade_all_upgrades_pip_itself_last() -> None:
+    order: list[str] = []
+
+    async def update(name: str, dry_run: bool = False) -> tuple[bool, str]:
+        order.append(name)
+        return True, ""
+
+    registry = ManagerRegistry(managers=[_named("pip", AsyncMock(side_effect=update))])
+    pkgs = [_op("pip", "pip"), _op("requests", "pip"), _op("rich", "pip")]
+    await registry.upgrade_all({"pip": pkgs})
+    assert order == ["requests", "rich", "pip"]
+
+
+async def test_upgrade_all_has_no_scan_timeout() -> None:
+    async def slow(name: str, dry_run: bool = False) -> tuple[bool, str]:
+        await asyncio.sleep(0.05)
+        return True, ""
+
+    registry = ManagerRegistry(managers=[_named("npm", AsyncMock(side_effect=slow))], timeout=0.001)
+    results = await registry.upgrade_all({"npm": [_op("a", "npm")]})
+    assert results[0].ok
+
+
+async def test_upgrade_all_unknown_manager_is_a_failed_result() -> None:
+    results = await ManagerRegistry(managers=[]).upgrade_all({"pip": [_op("a", "pip")]})
+    assert not results[0].ok and "not found" in results[0].output

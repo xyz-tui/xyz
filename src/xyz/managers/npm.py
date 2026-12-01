@@ -6,7 +6,7 @@ import os
 from datetime import datetime
 from urllib.parse import urlparse
 
-from .base import BaseManager, Package
+from .base import OUTDATED_TIMEOUT, BaseManager, OutdatedPackage, Package
 from ._subprocess import run_command
 
 
@@ -46,6 +46,27 @@ class NpmManager(BaseManager):
                 source = "npmjs.com"
             packages.append(Package(name=pkg_name, version=version, manager=self.name, install_date=install_date, source=source))
         return packages
+
+    async def outdated(self) -> builtins.list[OutdatedPackage]:
+        out, err, rc = await run_command(
+            ["npm", "outdated", "-g", "--json"], timeout_secs=OUTDATED_TIMEOUT
+        )
+        # npm outdated exits 1 when something is outdated
+        if rc not in (0, 1):
+            raise RuntimeError(err.strip().splitlines()[0] if err.strip() else f"npm exited {rc}")
+        if not out.strip():
+            return []
+        data = json.loads(out)
+        result: builtins.list[OutdatedPackage] = []
+        for pkg_name, info in data.items():
+            if not isinstance(info, dict):
+                continue
+            current = str(info.get("current", ""))
+            # `npm update -g` installs `wanted`; fall back to latest if absent
+            target = str(info.get("wanted") or info.get("latest") or "")
+            if target and target != current:
+                result.append(OutdatedPackage(pkg_name, current, target, self.name))
+        return sorted(result, key=lambda p: p.name)
 
     async def update(self, name: str, dry_run: bool = False) -> tuple[bool, str]:
         cmd = ["npm", "update", "-g", name]

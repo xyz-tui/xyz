@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
-from xyz.managers.pip import PipManager
 from xyz.managers.base import Package
+from xyz.managers.pip import PipManager
 
 
 @pytest.fixture
@@ -100,3 +102,27 @@ async def test_check_orphans_stub_returns_empty(manager, fake_subprocess) -> Non
 
 def test_manager_name_is_pip(manager) -> None:
     assert manager.name == "pip"
+
+
+async def test_outdated_parses_pip_json(fake_subprocess) -> None:
+    payload = json.dumps([
+        {"name": "requests", "version": "2.30.0", "latest_version": "2.32.0",
+         "latest_filetype": "wheel"},
+        {"name": "broken", "version": "1.0"},
+    ])
+    with fake_subprocess("xyz.managers.pip", stdout=payload) as run:
+        result = await PipManager().outdated()
+
+    assert [(p.name, p.current, p.latest, p.manager) for p in result] == [
+        ("requests", "2.30.0", "2.32.0", "pip")
+    ]
+    assert "--outdated" in run.call_args.args[0]
+    assert run.call_args.kwargs["timeout_secs"] > 3.0
+
+
+async def test_outdated_raises_on_failure(fake_subprocess) -> None:
+    with (
+        fake_subprocess("xyz.managers.pip", stderr="boom", returncode=1),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        await PipManager().outdated()

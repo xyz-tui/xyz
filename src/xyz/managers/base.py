@@ -29,6 +29,24 @@ class Package:
         return f"{size:.1f} TB"
 
 
+OUTDATED_TIMEOUT = 60.0  # seconds; outdated checks hit the network, so they get longer than scans
+
+
+@dataclass(frozen=True)
+class OutdatedPackage:
+    name: str
+    current: str
+    latest: str  # the version update() will install
+    manager: str
+
+
+@dataclass(frozen=True)
+class UpgradeResult:
+    pkg: OutdatedPackage
+    ok: bool
+    output: str
+
+
 class BaseManager(ABC):
     @property
     @abstractmethod
@@ -49,6 +67,10 @@ class BaseManager(ABC):
     @abstractmethod
     @abstractmethod
     async def check_orphans(self) -> builtins.list[Package]: ...
+
+    async def outdated(self) -> builtins.list[OutdatedPackage]:
+        """Packages with a newer version available. Raise on a failed check."""
+        return []
 
     async def get_deps(self, name: str) -> tuple[builtins.list[str], builtins.list[str]]:
         """Return (requires, required_by). Override in managers that support it."""

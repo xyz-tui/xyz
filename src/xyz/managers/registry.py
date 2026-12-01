@@ -104,7 +104,8 @@ class ManagerRegistry:
                 try:
                     ok, output = await manager.update(pkg.name)
                     result = UpgradeResult(pkg, ok, output)
-                except Exception as exc:
+                # Broad on purpose: one package failing must not stop the rest of the run.
+                except Exception as exc:  # noqa: BLE001
                     result = UpgradeResult(pkg, False, str(exc) or type(exc).__name__)
             results.append(result)
             if on_progress is not None:

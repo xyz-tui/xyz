@@ -1366,7 +1366,8 @@ class XYZApp(App[None]):
                 self._upgrade_running = False
                 try:
                     progress.dismiss()
-                except Exception:
+                # Best effort: the modal may already be gone; never mask the upgrade results.
+                except Exception:  # noqa: BLE001, S110
                     pass
 
             await self.push_screen_wait(UpgradeSummaryModal(results))

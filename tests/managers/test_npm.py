@@ -149,6 +149,8 @@ async def test_outdated_empty_output_is_empty(manager, fake_subprocess) -> None:
 
 
 async def test_outdated_raises_on_real_failure(manager, fake_subprocess) -> None:
-    with fake_subprocess("xyz.managers.npm", stderr="npm ERR! network", returncode=2):
-        with pytest.raises(RuntimeError, match="network"):
-            await manager.outdated()
+    with (
+        fake_subprocess("xyz.managers.npm", stderr="npm ERR! network", returncode=2),
+        pytest.raises(RuntimeError, match="network"),
+    ):
+        await manager.outdated()

@@ -4,7 +4,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 
-from xyz.managers.base import BaseManager, Package
+from xyz.managers.base import BaseManager, OutdatedPackage, Package
 from xyz.managers.registry import ManagerRegistry
 
 
@@ -126,8 +126,6 @@ async def test_registry_keeps_list_when_orphan_check_times_out() -> None:
 
 
 # -- outdated scan / upgrade_all --
-
-from xyz.managers.base import OutdatedPackage  # noqa: E402
 
 
 def _op(name: str, manager: str) -> OutdatedPackage:
